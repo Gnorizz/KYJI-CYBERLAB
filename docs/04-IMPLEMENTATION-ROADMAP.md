@@ -116,15 +116,24 @@ within the approved lab scope.
 
 **Purpose:** Expand target realism and environment diversity.
 
-Deliverables: - Optional VM provider adapters. - Hyper-V and/or
-VirtualBox integration after compatibility testing. - Windows and Linux
-target images. - Multi-host enterprise-style networks. - Snapshots and
-restore workflows. - Advanced network topology and service dependencies.
+Deliverables: - **Core multi-host networking (Docker-based):** Multi-host
+enterprise-style Linux networks, advanced network topology, and
+supporting service dependencies built on the Docker provider. -
+**Optional VM provider expansions:** Hyper-V and/or VirtualBox
+integration after compatibility testing, Windows VM target images, and
+VM snapshot/restore workflows.
 
-Exit criteria: - VM lifecycle and cleanup are reliable. - Network
-isolation is verified. - Snapshot restoration is repeatable. - Resource
-requirements are disclosed. - Provider-specific failures do not
-compromise the host.
+Initial-release note: Hyper-V, VirtualBox, and Windows VM target
+providers are optional provider expansions that do not automatically
+block the initial release when the required Docker-based capabilities
+(including supported multi-host Linux scenarios) are complete and
+verified.
+
+Exit criteria: - Multi-host Docker network isolation and service
+dependencies are verified. - Where optional VM providers are enabled, VM
+lifecycle, cleanup, network isolation, and snapshot restoration are
+reliable. - Resource requirements are disclosed. - Provider-specific
+failures do not compromise the host.
 
 ### Phase 8 --- Intelligence & Forensics
 

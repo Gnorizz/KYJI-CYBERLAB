@@ -1,0 +1,56 @@
+{
+  "name": "kyji-cyberlab",
+  "productName": "KYJI CYBERLAB",
+  "version": "0.1.0",
+  "description": "Isolated, extensible cybersecurity cyber-range desktop platform for realistic security operations, research, and education.",
+  "author": "KYJI CYBERLAB",
+  "private": true,
+  "type": "module",
+  "main": "dist-electron/main/index.cjs",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 3000",
+    "dev:electron": "node scripts/dev-electron.mjs",
+    "build:renderer": "vite build",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build": "npm run build:renderer && npm run build:electron",
+    "lint": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:security": "vitest run tests/security",
+    "test:e2e": "playwright test",
+    "icons:generate": "node scripts/generate-icons.mjs",
+    "rebuild:native": "electron-rebuild -f -w better-sqlite3",
+    "package:win": "npm run build && electron-builder --win",
+    "package:win:dir": "npm run build && electron-builder --win --dir"
+  },
+  "dependencies": {
+    "@google/genai": "^3.12.0",
+    "better-sqlite3": "12.11.1",
+    "lucide-react": "1.95.0",
+    "react": "19.1.1",
+    "react-dom": "19.1.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "4.2.1",
+    "@playwright/test": "1.66.1",
+    "@tailwindcss/vite": "4.1.18",
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "22.19.0",
+    "@types/react": "19.1.17",
+    "@types/react-dom": "19.1.10",
+    "@vitejs/plugin-react": "5.2.0",
+    "electron": "39.8.10",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "tailwindcss": "4.1.18",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vitest": "4.1.12"
+  },
+  "engines": {
+    "node": ">=20.19.0 <25.0.0"
+  }
+}

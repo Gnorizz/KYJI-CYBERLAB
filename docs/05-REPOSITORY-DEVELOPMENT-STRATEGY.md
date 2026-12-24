@@ -102,27 +102,48 @@ deferred.
 ## 7. AI Studio repository workflow
 
 AI Studio may assist with code generation and repository edits, but
-every change must be treated as a proposed patch.
+every change must be treated as a proposed patch and reviewed before
+merging into `main`.
 
-Before implementation: 1. Confirm the correct GitHub repository is
-connected. 2. Confirm the intended branch. 3. Compare the imported
-branch and commit with GitHub. 4. Confirm the repository tree and
-lockfile are present. 5. Confirm the tool has not silently substituted
-mocks or removed native dependencies. 6. Ensure the current local work
-is committed or backed up.
+### Pre-phase verification
 
-For each implementation stage: 1. Give AI Studio one bounded task. 2.
-Require it to inspect existing files and imports before editing. 3.
-Require a short plan and list of files to change. 4. Require
-implementation without unrelated refactoring. 5. Require tests and
-checks relevant to the change. 6. Require a report of exact commands run
-and their results. 7. Review the diff and file paths locally. 8. Pull or
-export the changes into the local working copy. 9. Run local typecheck,
-tests and build. 10. Commit only after verification.
+Before starting an authorised phase: 1. Confirm the correct GitHub
+repository is connected (where Git metadata is available; note AI
+Studio's imported snapshot may not include `.git`). 2. Confirm the
+intended branch and commit on the local/GitHub side. 3. Confirm
+existing repository structure, lockfile, and approved specifications are
+present. 4. Ensure current local work is committed or backed up.
 
-If AI Studio cannot switch to the intended branch, stop and resolve the
-branch/import issue. Do not continue on an unintended branch and assume
-the work is connected.
+### Phase-level execution workflow
+
+Development proceeds through **one comprehensive implementation prompt
+per authorised phase**: 1. Divide the authorised phase into logical,
+ordered internal stages with clear objectives, dependencies, and
+deliverables. 2. Before each internal stage, inspect existing files,
+imports, and dependencies. 3. Implement each stage in order without
+requiring separate user authorisation between ordinary internal stages.
+4. Run relevant checks for each stage and fix failures before advancing.
+5. Perform phase-wide integration, regression, architectural, and
+security audits once all stages are implemented. 6. Provide a
+comprehensive phase completion report stating exact commands run,
+results, verification categories, and unverified limitations. 7. Stop
+and await explicit authorisation before starting the next phase.
+
+If a genuinely significant architectural contradiction, destructive
+change, or security blocker is discovered mid-phase, stop and explain it
+rather than making an irreversible assumption.
+
+### Local Git review and milestone testing
+
+At phase boundaries (and meaningful Windows integration milestones): 1.
+Review diffs, file paths, and lockfile changes locally. 2. Confirm no
+mocks or placeholders replaced real required dependencies. 3. Sync the
+reviewed changes into the local Windows working copy. 4. Run local
+typecheck, tests, build, and milestone Windows runtime checks. 5. Commit
+recoverable, verified units of work and protect `main`.
+
+If Git/branch state cannot be verified directly inside AI Studio, record
+that limitation explicitly rather than assuming branch alignment.
 
 ## 8. Mandatory implementation prompt rules
 
