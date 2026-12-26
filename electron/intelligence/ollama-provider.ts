@@ -1,3 +1,4 @@
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { AI_LIMITS, type AiProviderCapabilities } from '@shared/contracts/ai';
 import { redactSecretsText } from '../security/redaction';
 import { AiError } from './errors';
@@ -12,11 +13,27 @@ import type {
 const DEFAULT_OLLAMA_ENDPOINT = 'http://127.0.0.1:11434';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
+function isLoopbackResolvedAddress(address: string): boolean {
+  const lower = address.trim().toLowerCase();
+  return lower === '127.0.0.1' || lower === '::1' || lower === '::ffff:127.0.0.1';
+}
+
+function isRedirectResponse(response: Response): boolean {
+  return (
+    response.type === 'opaqueredirect' ||
+    (response.status >= 300 && response.status < 400)
+  );
+}
+
 /**
- * Enforces SSRF protection on Ollama endpoints: only local loopback HTTP/HTTPS URLs are allowed.
+ * Enforces SSRF protection on Ollama endpoints: only canonical local loopback HTTP/HTTPS origins
+ * without userinfo, query strings, or URL fragments are allowed.
  */
 export function validateLocalOllamaEndpoint(rawUrl?: string | null): string {
   const candidate = (rawUrl ?? DEFAULT_OLLAMA_ENDPOINT).trim();
+  if (/[\0\r\n\s]/.test(candidate)) {
+    throw new AiError('INVALID_PAYLOAD', 'Ollama URL must not contain whitespace or control characters.');
+  }
   let parsed: URL;
   try {
     parsed = new URL(candidate);
@@ -26,7 +43,14 @@ export function validateLocalOllamaEndpoint(rawUrl?: string | null): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new AiError('SCOPE_VIOLATION', 'Ollama endpoint must use http: or https:.');
   }
-  if (!ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+  if (parsed.username || parsed.password) {
+    throw new AiError('SCOPE_VIOLATION', 'Ollama endpoint must not contain embedded credentials.');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new AiError('SCOPE_VIOLATION', 'Ollama endpoint must not contain query parameters or fragments.');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!ALLOWED_LOOPBACK_HOSTS.has(hostname)) {
     throw new AiError(
       'SCOPE_VIOLATION',
       `Ollama endpoint host "${parsed.hostname}" is rejected. Only local loopback hosts (127.0.0.1, localhost, ::1) are permitted.`,
@@ -36,18 +60,49 @@ export function validateLocalOllamaEndpoint(rawUrl?: string | null): string {
 }
 
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
+export type DnsLookupLike = (
+  hostname: string,
+  options: { all: true },
+) => Promise<Array<{ address: string; family: number }>>;
 
 /**
  * Optional local AI provider communicating with a user-managed Ollama daemon
- * on loopback (127.0.0.1:11434). Never blocks offline labs/forensics if absent.
+ * on loopback (127.0.0.1:11434). Never follows HTTP redirects and never blocks
+ * offline labs/forensics if absent.
  */
 export class OllamaProvider implements AiProvider {
   readonly id = 'ollama' as const;
   private readonly fetchFn: FetchLike;
+  private readonly lookupFn: DnsLookupLike;
   private readonly activeControllers = new Map<string, AbortController>();
 
-  constructor(fetchFn?: FetchLike) {
+  constructor(fetchFn?: FetchLike, lookupFn?: DnsLookupLike) {
     this.fetchFn = fetchFn ?? fetch;
+    this.lookupFn = lookupFn ?? ((host, opts) => dnsLookup(host, opts));
+  }
+
+  private async assertLoopbackDnsResolution(endpointOrigin: string): Promise<void> {
+    const parsed = new URL(endpointOrigin);
+    const hostname = parsed.hostname.toLowerCase();
+    // IP literals require no DNS resolution; verify hostname "localhost" resolves strictly to loopback.
+    if (hostname !== 'localhost') {
+      return;
+    }
+    let addresses: Array<{ address: string; family: number }>;
+    try {
+      addresses = await this.lookupFn(hostname, { all: true });
+    } catch {
+      throw new AiError(
+        'AI_PROVIDER_UNAVAILABLE',
+        `Unable to resolve local Ollama host "${hostname}" safely.`,
+      );
+    }
+    if (addresses.length === 0 || addresses.some((entry) => !isLoopbackResolvedAddress(entry.address))) {
+      throw new AiError(
+        'SCOPE_VIOLATION',
+        `Ollama host "${hostname}" resolved to a non-loopback address and was blocked.`,
+      );
+    }
   }
 
   async getCapabilities(config: AiProviderConfigState): Promise<AiProviderCapabilities> {
@@ -78,10 +133,32 @@ export class OllamaProvider implements AiProvider {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), AI_LIMITS.ollamaProbeTimeoutMs);
     try {
+      await this.assertLoopbackDnsResolution(endpointOrigin);
       const response = await this.fetchFn(`${endpointOrigin}/api/tags`, {
         method: 'GET',
+        redirect: 'manual',
         signal: controller.signal,
       });
+      if (isRedirectResponse(response)) {
+        return {
+          providerId: 'ollama',
+          displayName: 'Ollama (Optional Local Daemon)',
+          kind: 'local',
+          isActive: config.isActive,
+          enabled: true,
+          status: 'unavailable',
+          selectedModel: config.modelName,
+          availableModels: [],
+          endpointUrl: endpointOrigin,
+          thinkingLevel: config.thinkingLevel,
+          credentialSource: 'none',
+          osEncryptionAvailable: false,
+          supportsCancellation: true,
+          supportsStructuredOutput: true,
+          detail: `Local Ollama endpoint returned an HTTP redirect (${response.status}), which is blocked to enforce loopback isolation.`,
+          checkedAt,
+        };
+      }
       if (!response.ok) {
         return {
           providerId: 'ollama',
@@ -202,9 +279,11 @@ export class OllamaProvider implements AiProvider {
     const timer = setTimeout(() => controller.abort(new Error('Timed out')), request.timeoutMs);
 
     try {
+      await this.assertLoopbackDnsResolution(endpointOrigin);
       const response = await this.fetchFn(`${endpointOrigin}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        redirect: 'manual',
         signal: controller.signal,
         body: JSON.stringify({
           model: request.modelName,
@@ -216,6 +295,13 @@ export class OllamaProvider implements AiProvider {
           ],
         }),
       });
+
+      if (isRedirectResponse(response)) {
+        throw new AiError(
+          'SCOPE_VIOLATION',
+          `Local Ollama endpoint attempted an HTTP redirect (${response.status}), which is blocked to prevent off-loopback SSRF.`,
+        );
+      }
 
       if (!response.ok) {
         const errBody = redactSecretsText(await response.text().catch(() => ''));
@@ -244,6 +330,12 @@ export class OllamaProvider implements AiProvider {
           throw new AiError('AI_REQUEST_FAILED', `Local Ollama request timed out after ${request.timeoutMs} ms.`);
         }
         throw new AiError('AI_REQUEST_CANCELLED', 'Local Ollama request was cancelled.');
+      }
+      if (/redirect/i.test(msg)) {
+        throw new AiError(
+          'SCOPE_VIOLATION',
+          'Local Ollama endpoint attempted a prohibited redirect and was blocked.',
+        );
       }
       throw new AiError(
         'AI_PROVIDER_UNAVAILABLE',

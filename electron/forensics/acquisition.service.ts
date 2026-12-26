@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { posix as posixPath } from 'node:path';
 import {
   FORENSIC_LIMITS,
   type AcquisitionOutcome,
@@ -52,24 +53,78 @@ interface AcqRow {
   completed_at: string | null;
 }
 
-const ALLOWED_ACQUISITION_PATHS = /^\/(var\/log|srv|etc\/hostname|etc\/os-release|etc\/hosts|tmp\/kyji-forensics)\/[a-zA-Z0-9._/-]{1,180}$/;
+const EXACT_ALLOWED_ACQUISITION_FILES = new Set([
+  '/etc/hostname',
+  '/etc/os-release',
+  '/etc/hosts',
+]);
+
+const ALLOWED_ACQUISITION_DIR_PREFIXES = [
+  '/var/log/',
+  '/srv/',
+  '/tmp/kyji-forensics/',
+] as const;
+
+const SAFE_SEGMENT_PATTERN = /^[a-zA-Z0-9._-]+$/;
 
 function validateSelectedPath(raw: string | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  if (trimmed.includes('..') || trimmed.includes('\0') || /^[a-zA-Z]:\\/.test(trimmed) || trimmed.startsWith('\\\\')) {
+  if (trimmed.length === 0 || trimmed.length > 200) {
     throw new ForensicError(
       'SCOPE_VIOLATION',
-      `Acquisition path "${trimmed}" is rejected. Host Windows paths and traversal segments are prohibited.`,
+      'Acquisition path is empty or exceeds the maximum permitted length.',
     );
   }
-  if (!ALLOWED_ACQUISITION_PATHS.test(trimmed)) {
+  if (
+    /[\x00-\x1f\x7f]/.test(trimmed) ||
+    trimmed.includes('\\') ||
+    /^[a-zA-Z]:/.test(trimmed) ||
+    trimmed.startsWith('\\\\') ||
+    /%[0-9a-fA-F]{2}/.test(trimmed)
+  ) {
     throw new ForensicError(
       'SCOPE_VIOLATION',
-      `Acquisition path "${trimmed}" must remain inside an authorised container prefix (/var/log/, /srv/, /tmp/kyji-forensics/).`,
+      `Acquisition path "${trimmed}" is rejected. Host Windows paths, UNC paths, encoded sequences, backslashes, and control characters are prohibited.`,
     );
   }
-  return trimmed;
+  if (!trimmed.startsWith('/') || trimmed.includes('//') || trimmed.endsWith('/')) {
+    throw new ForensicError(
+      'SCOPE_VIOLATION',
+      `Acquisition path "${trimmed}" must be a canonical absolute container file path without trailing or duplicate slashes.`,
+    );
+  }
+
+  const normalized = posixPath.normalize(trimmed);
+  if (normalized !== trimmed) {
+    throw new ForensicError(
+      'SCOPE_VIOLATION',
+      `Acquisition path "${trimmed}" is not in canonical POSIX form.`,
+    );
+  }
+
+  const segments = normalized.slice(1).split('/');
+  if (segments.some((seg) => seg.length === 0 || seg === '.' || seg === '..' || !SAFE_SEGMENT_PATTERN.test(seg))) {
+    throw new ForensicError(
+      'SCOPE_VIOLATION',
+      `Acquisition path "${trimmed}" contains disallowed path segments or traversal tokens.`,
+    );
+  }
+
+  if (EXACT_ALLOWED_ACQUISITION_FILES.has(normalized)) {
+    return normalized;
+  }
+
+  const insideAllowedPrefix = ALLOWED_ACQUISITION_DIR_PREFIXES.some((prefix) =>
+    normalized.startsWith(prefix),
+  );
+  if (!insideAllowedPrefix) {
+    throw new ForensicError(
+      'SCOPE_VIOLATION',
+      `Acquisition path "${trimmed}" must remain inside an authorised container prefix (/var/log/, /srv/, /tmp/kyji-forensics/) or exact allowlisted metadata file.`,
+    );
+  }
+  return normalized;
 }
 
 function mapAcqRow(row: AcqRow): ForensicAcquisitionJob {
@@ -424,9 +479,32 @@ export class ForensicAcquisitionService {
         if (!safe) {
           throw new ForensicError('SCOPE_VIOLATION', 'Missing or disallowed acquisition file path.');
         }
+        const matchedPrefix = EXACT_ALLOWED_ACQUISITION_FILES.has(safe)
+          ? safe
+          : (ALLOWED_ACQUISITION_DIR_PREFIXES.find((prefix) => safe.startsWith(prefix)) ?? '');
+        const isExact = EXACT_ALLOWED_ACQUISITION_FILES.has(safe) ? 'exact' : 'prefix';
+        const readScript =
+          'target="$1"; root="$2"; mode="$3"; maxbytes="$4"; ' +
+          'if [ -L "$target" ]; then echo "__KYJI_SYMLINK_REJECTED__" >&2; exit 2; fi; ' +
+          'if [ ! -f "$target" ]; then echo "__KYJI_NOT_REGULAR_FILE__" >&2; exit 2; fi; ' +
+          'if command -v realpath >/dev/null 2>&1; then resolved=$(realpath -- "$target" 2>/dev/null || exit 2); ' +
+          'elif command -v readlink >/dev/null 2>&1; then resolved=$(readlink -f -- "$target" 2>/dev/null || exit 2); ' +
+          'else resolved="$target"; fi; ' +
+          'if [ "$mode" = "exact" ]; then [ "$resolved" = "$root" ] || { echo "__KYJI_SCOPE_ESCAPE__" >&2; exit 2; }; ' +
+          'else case "$resolved" in "$root"*) ;; *) echo "__KYJI_SCOPE_ESCAPE__" >&2; exit 2;; esac; fi; ' +
+          'head -c "$maxbytes" -- "$resolved"';
         return {
-          argv: ['head', '-c', String(FORENSIC_LIMITS.maxEvidenceBytes), '--', safe],
-          filename: safe.split('/').pop() ?? 'acquired-file.bin',
+          argv: [
+            'sh',
+            '-c',
+            readScript,
+            'kyji-acq-file',
+            safe,
+            matchedPrefix,
+            isExact,
+            String(FORENSIC_LIMITS.maxEvidenceBytes),
+          ],
+          filename: posixPath.basename(safe) || 'acquired-file.bin',
           sourceId: safe,
           maxBytes: FORENSIC_LIMITS.maxEvidenceBytes,
         };
@@ -458,13 +536,21 @@ export class ForensicAcquisitionService {
       typeof context.parameters['requestedPath'] === 'string'
         ? context.parameters['requestedPath']
         : null;
-    const durationSec = Math.min(
-      Number(context.parameters['captureDurationSec'] ?? 10) || 10,
-      FORENSIC_LIMITS.maxLiveCaptureDurationSec,
+    const rawDuration = Number(context.parameters['captureDurationSec'] ?? 10);
+    const durationSec = Math.max(
+      1,
+      Math.min(
+        Number.isFinite(rawDuration) ? Math.trunc(rawDuration) : 10,
+        FORENSIC_LIMITS.maxLiveCaptureDurationSec,
+      ),
     );
-    const maxPackets = Math.min(
-      Number(context.parameters['captureMaxPackets'] ?? 100) || 100,
-      FORENSIC_LIMITS.maxLiveCapturePackets,
+    const rawPackets = Number(context.parameters['captureMaxPackets'] ?? 100);
+    const maxPackets = Math.max(
+      1,
+      Math.min(
+        Number.isFinite(rawPackets) ? Math.trunc(rawPackets) : 100,
+        FORENSIC_LIMITS.maxLiveCapturePackets,
+      ),
     );
 
     const now = new Date().toISOString();

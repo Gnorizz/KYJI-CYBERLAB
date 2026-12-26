@@ -230,6 +230,29 @@ export class LabSessionService {
     return rows.length;
   }
 
+  invalidateAllOnShutdown(reason = 'Application shutting down.'): number {
+    const db = this.database.getConnection();
+    const rows = db
+      .prepare("SELECT id, lab_id, target_id FROM lab_sessions WHERE state = 'active'")
+      .all() as Array<{ id: string; lab_id: string; target_id: string }>;
+
+    for (const row of rows) {
+      this.markSessionClosed(row.id, 'invalidated', reason);
+      this.audit.record({
+        eventType: 'session.invalidated',
+        actor: 'session-service',
+        labId: row.lab_id,
+        targetId: row.target_id,
+        decision: 'info',
+        outcome: 'invalidated',
+        message: `Closed isolated lab session "${row.id}" on shutdown: ${reason}`,
+      });
+    }
+    this.pendingOpenTokens.clear();
+    this.pendingCommandTokens.clear();
+    return rows.length;
+  }
+
   private async verifyLiveIsolationAndOwnership(
     labId: string,
     targetId: string,

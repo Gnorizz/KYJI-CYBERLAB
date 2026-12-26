@@ -424,51 +424,61 @@ export class ScopePolicyService {
       );
     }
 
-    // 4. Validate requested host override if supplied.
-    const candidateHost = request.requestedHost ?? target.hostname;
-    const parsedHostAsIp = candidateHost ? parseIpAddress(candidateHost) : null;
-    const effectiveIpString = target.ipAddress ?? (parsedHostAsIp ? parsedHostAsIp.normalized : null);
-
-    // 5. Enforce network CIDR allowlist and block public targets by default.
-    if (effectiveIpString !== null) {
-      const parsedIp = parseIpAddress(effectiveIpString);
+    // Helper to validate any IP address against public-target policy and allowed CIDRs.
+    const validateIpAgainstScope = (
+      ipString: string,
+      label: string,
+    ): { ok: true; parsed: ReturnType<typeof parseIpAddress> & {} } | { ok: false; decision: PolicyDecision } => {
+      const parsedIp = parseIpAddress(ipString);
       if (!parsedIp) {
-        return buildDecision(
-          false,
-          'DENY_INVALID_NETWORK_RANGE',
-          `Target IP address "${effectiveIpString}" is malformed.`,
-          refs,
-        );
+        return {
+          ok: false,
+          decision: buildDecision(
+            false,
+            'DENY_INVALID_NETWORK_RANGE',
+            `${label} IP address "${ipString}" is malformed.`,
+            refs,
+          ),
+        };
       }
 
       if (!scope.allowPublicTargets && !isNonPublicIp(parsedIp)) {
-        return buildDecision(
-          false,
-          'DENY_PUBLIC_TARGET_PROHIBITED',
-          `Public target IP "${parsedIp.normalized}" is prohibited by default-deny policy.`,
-          refs,
-        );
+        return {
+          ok: false,
+          decision: buildDecision(
+            false,
+            'DENY_PUBLIC_TARGET_PROHIBITED',
+            `Public ${label.toLowerCase()} IP "${parsedIp.normalized}" is prohibited by default-deny policy.`,
+            refs,
+          ),
+        };
       }
 
       if (scope.allowedCidrs.length === 0) {
-        return buildDecision(
-          false,
-          'DENY_NETWORK_OUT_OF_SCOPE',
-          'IP-addressed target has no allowlisted CIDR ranges in scope.',
-          refs,
-        );
+        return {
+          ok: false,
+          decision: buildDecision(
+            false,
+            'DENY_NETWORK_OUT_OF_SCOPE',
+            `IP-addressed ${label.toLowerCase()} has no allowlisted CIDR ranges in scope.`,
+            refs,
+          ),
+        };
       }
 
       let matchedCidr = false;
       for (const rawCidr of scope.allowedCidrs) {
         const parsedCidr = parseCidr(rawCidr);
         if (!parsedCidr.ok) {
-          return buildDecision(
-            false,
-            parsedCidr.reason === 'wildcard' ? 'DENY_WILDCARD_PROHIBITED' : 'DENY_INVALID_NETWORK_RANGE',
-            `Scope contains invalid or wildcard CIDR "${rawCidr}".`,
-            refs,
-          );
+          return {
+            ok: false,
+            decision: buildDecision(
+              false,
+              parsedCidr.reason === 'wildcard' ? 'DENY_WILDCARD_PROHIBITED' : 'DENY_INVALID_NETWORK_RANGE',
+              `Scope contains invalid or wildcard CIDR "${rawCidr}".`,
+              refs,
+            ),
+          };
         }
         if (isIpInCidr(parsedIp, parsedCidr.cidr)) {
           matchedCidr = true;
@@ -477,48 +487,140 @@ export class ScopePolicyService {
       }
 
       if (!matchedCidr) {
+        return {
+          ok: false,
+          decision: buildDecision(
+            false,
+            'DENY_NETWORK_OUT_OF_SCOPE',
+            `${label} IP "${parsedIp.normalized}" is outside all allowlisted lab CIDR ranges.`,
+            refs,
+          ),
+        };
+      }
+
+      return { ok: true, parsed: parsedIp };
+    };
+
+    // 4. Enforce network CIDR allowlist and block public targets on authoritative target.ipAddress.
+    let parsedTargetIp: (ReturnType<typeof parseIpAddress> & {}) | null = null;
+    if (target.ipAddress !== null) {
+      const check = validateIpAgainstScope(target.ipAddress, 'Target');
+      if (!check.ok) {
+        return check.decision;
+      }
+      parsedTargetIp = check.parsed;
+    }
+
+    // 5. Independently validate requestedHost (IP or hostname) — never allow IP-form requestedHost to skip scope or pivot off target.ipAddress.
+    const requestedHostRaw = request.requestedHost !== undefined ? request.requestedHost.trim() : null;
+    const requestedHostAsIp = requestedHostRaw !== null ? parseIpAddress(requestedHostRaw) : null;
+
+    if (requestedHostRaw !== null) {
+      if (requestedHostRaw.length === 0 || /[\0\r\n\s/%]/.test(requestedHostRaw)) {
         return buildDecision(
           false,
-          'DENY_NETWORK_OUT_OF_SCOPE',
-          `Target IP "${parsedIp.normalized}" is outside all allowlisted lab CIDR ranges.`,
+          'DENY_INVALID_NETWORK_RANGE',
+          `Requested host "${request.requestedHost}" is malformed or contains disallowed characters.`,
           refs,
         );
+      }
+
+      if (requestedHostAsIp) {
+        const reqCheck = validateIpAgainstScope(requestedHostRaw, 'Requested host');
+        if (!reqCheck.ok) {
+          return reqCheck.decision;
+        }
+        if (
+          parsedTargetIp &&
+          (parsedTargetIp.family !== requestedHostAsIp.family ||
+            parsedTargetIp.value !== requestedHostAsIp.value)
+        ) {
+          return buildDecision(
+            false,
+            'DENY_NETWORK_OUT_OF_SCOPE',
+            `Requested host IP "${requestedHostAsIp.normalized}" does not match authoritative target IP "${parsedTargetIp.normalized}".`,
+            refs,
+          );
+        }
+      } else {
+        // Check target hostname consistency & hostname policy below.
+        const normalizedReqHost = requestedHostRaw.toLowerCase();
+        if (isWildcardHostname(normalizedReqHost) || !validateExplicitHostname(normalizedReqHost)) {
+          return buildDecision(
+            false,
+            'DENY_WILDCARD_PROHIBITED',
+            `Requested host "${request.requestedHost}" is invalid, ambiguous, or contains wildcards.`,
+            refs,
+          );
+        }
+        if (!scope.allowPublicTargets && !isPrivateLabHostname(normalizedReqHost)) {
+          return buildDecision(
+            false,
+            'DENY_PUBLIC_TARGET_PROHIBITED',
+            `Public hostname "${normalizedReqHost}" is prohibited by default-deny policy.`,
+            refs,
+          );
+        }
+        if (scope.allowedHostnames.length > 0 && !scope.allowedHostnames.includes(normalizedReqHost)) {
+          return buildDecision(
+            false,
+            'DENY_HOSTNAME_OUT_OF_SCOPE',
+            `Hostname "${normalizedReqHost}" is not in the lab scope hostname allowlist.`,
+            refs,
+          );
+        }
+        if (target.hostname && target.hostname.trim().toLowerCase() !== normalizedReqHost) {
+          return buildDecision(
+            false,
+            'DENY_HOSTNAME_OUT_OF_SCOPE',
+            `Requested hostname "${normalizedReqHost}" does not match authoritative target hostname "${target.hostname}".`,
+            refs,
+          );
+        }
       }
     }
 
-    // 6. Enforce explicit hostname allowlist & block public hostnames by default.
-    if (candidateHost && !parsedHostAsIp) {
-      const normalizedHost = candidateHost.trim().toLowerCase();
-      if (isWildcardHostname(normalizedHost) || !validateExplicitHostname(normalizedHost)) {
-        return buildDecision(
-          false,
-          'DENY_WILDCARD_PROHIBITED',
-          `Hostname "${candidateHost}" is invalid or contains wildcards.`,
-          refs,
-        );
-      }
+    // 6. Enforce explicit hostname allowlist & block public hostnames on target.hostname when present.
+    if (target.hostname !== null && target.hostname.trim().length > 0 && !requestedHostRaw) {
+      const targetHostAsIp = parseIpAddress(target.hostname);
+      if (targetHostAsIp) {
+        const hostIpCheck = validateIpAgainstScope(target.hostname, 'Target hostname');
+        if (!hostIpCheck.ok) {
+          return hostIpCheck.decision;
+        }
+      } else {
+        const normalizedHost = target.hostname.trim().toLowerCase();
+        if (isWildcardHostname(normalizedHost) || !validateExplicitHostname(normalizedHost)) {
+          return buildDecision(
+            false,
+            'DENY_WILDCARD_PROHIBITED',
+            `Hostname "${target.hostname}" is invalid or contains wildcards.`,
+            refs,
+          );
+        }
 
-      if (!scope.allowPublicTargets && !isPrivateLabHostname(normalizedHost)) {
-        return buildDecision(
-          false,
-          'DENY_PUBLIC_TARGET_PROHIBITED',
-          `Public hostname "${normalizedHost}" is prohibited by default-deny policy.`,
-          refs,
-        );
-      }
+        if (!scope.allowPublicTargets && !isPrivateLabHostname(normalizedHost)) {
+          return buildDecision(
+            false,
+            'DENY_PUBLIC_TARGET_PROHIBITED',
+            `Public hostname "${normalizedHost}" is prohibited by default-deny policy.`,
+            refs,
+          );
+        }
 
-      if (scope.allowedHostnames.length > 0 && !scope.allowedHostnames.includes(normalizedHost)) {
-        return buildDecision(
-          false,
-          'DENY_HOSTNAME_OUT_OF_SCOPE',
-          `Hostname "${normalizedHost}" is not in the lab scope hostname allowlist.`,
-          refs,
-        );
+        if (scope.allowedHostnames.length > 0 && !scope.allowedHostnames.includes(normalizedHost)) {
+          return buildDecision(
+            false,
+            'DENY_HOSTNAME_OUT_OF_SCOPE',
+            `Hostname "${normalizedHost}" is not in the lab scope hostname allowlist.`,
+            refs,
+          );
+        }
       }
     }
 
     // 7. Require at least one explicit network/hostname match if no IP exists.
-    if (effectiveIpString === null && !candidateHost) {
+    if (!parsedTargetIp && !requestedHostAsIp && !requestedHostRaw && !target.hostname) {
       return buildDecision(
         false,
         'DENY_NETWORK_OUT_OF_SCOPE',

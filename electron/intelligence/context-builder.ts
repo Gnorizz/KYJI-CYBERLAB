@@ -116,7 +116,7 @@ export class AiContextBuilder {
             name: scrubUntrustedText(t.name, 120),
             type: t.target_type,
             ip: t.ip_address,
-            hostname: t.hostname,
+            hostname: t.hostname ? scrubUntrustedText(String(t.hostname), 120) : null,
             state: t.lifecycle_state,
           })),
         },
@@ -235,7 +235,12 @@ export class AiContextBuilder {
               environmentMode: inst['environment_mode'],
               state: inst['state'],
               labId: inst['lab_id'],
-              objectives,
+              objectives: objectives.map((o) => ({
+                ...o,
+                failure_reason: o['failure_reason']
+                  ? scrubUntrustedText(String(o['failure_reason']), 300)
+                  : null,
+              })),
               evidence: evidence.map((e) => ({
                 ...e,
                 summary: scrubUntrustedText(String(e['summary'] ?? ''), 300),
@@ -295,11 +300,15 @@ export class AiContextBuilder {
               summary: scrubUntrustedText(String(inv['summary'] ?? ''), 600),
               alerts: alerts.map((a) => ({
                 ...a,
+                rule_name: scrubUntrustedText(String(a['rule_name'] ?? ''), 200),
+                title: scrubUntrustedText(String(a['title'] ?? ''), 200),
                 explanation: scrubUntrustedText(String(a['explanation'] ?? ''), 400),
                 evidence_summary: scrubUntrustedText(String(a['evidence_summary'] ?? ''), 400),
               })),
               events: events.map((e) => ({
                 ...e,
+                category: scrubUntrustedText(String(e['category'] ?? ''), 120),
+                source_type: scrubUntrustedText(String(e['source_type'] ?? ''), 120),
                 message: scrubUntrustedText(String(e['message'] ?? ''), 300),
               })),
             },
@@ -336,10 +345,19 @@ export class AiContextBuilder {
           `NETWORK_OBSERVATIONS:\n${JSON.stringify(
             {
               labId: targetLabId,
-              networks: nets,
-              discoveredHosts: hosts,
+              networks: nets.map((n) => ({
+                ...n,
+                name: scrubUntrustedText(String(n['name'] ?? ''), 120),
+              })),
+              discoveredHosts: hosts.map((h) => ({
+                ...h,
+                hostname: h['hostname'] ? scrubUntrustedText(String(h['hostname']), 120) : null,
+              })),
               observedServices: services.map((s) => ({
                 ...s,
+                service_name: s['service_name']
+                  ? scrubUntrustedText(String(s['service_name']), 120)
+                  : null,
                 banner: scrubUntrustedText(String(s['banner'] ?? ''), 200),
               })),
             },
@@ -426,6 +444,8 @@ export class AiContextBuilder {
               description: scrubUntrustedText(String(fcase['description'] ?? ''), 600),
               preservedEvidence: evidence.map((e) => ({
                 ...e,
+                original_filename: scrubUntrustedText(String(e['original_filename'] ?? ''), 200),
+                source_identifier: scrubUntrustedText(String(e['source_identifier'] ?? ''), 200),
                 limitations: scrubUntrustedText(String(e['limitations'] ?? ''), 250),
               })),
               fileAnalyses: analyses.map((a) => ({
@@ -434,21 +454,33 @@ export class AiContextBuilder {
                 entropyBits: a['entropy_bits'],
                 suspiciousFlags: scrubUntrustedText(String(a['suspicious_json'] ?? '[]'), 400),
                 redactedExcerpt: scrubUntrustedText(String(a['text_excerpt'] ?? ''), 800),
+                limitations: scrubUntrustedText(String(a['limitations'] ?? ''), 250),
               })),
-              networkCaptures: captures,
+              networkCaptures: captures.map((c) => ({
+                ...c,
+                observed_hosts_json: scrubUntrustedText(String(c['observed_hosts_json'] ?? '[]'), 400),
+                limitations: scrubUntrustedText(String(c['limitations'] ?? ''), 250),
+              })),
               networkSessions: sessions.map((s) => ({
                 ...s,
                 dns_queries_json: scrubUntrustedText(String(s['dns_queries_json'] ?? '[]'), 300),
                 http_summaries_json: scrubUntrustedText(String(s['http_summaries_json'] ?? '[]'), 400),
                 tls_sni_json: scrubUntrustedText(String(s['tls_sni_json'] ?? '[]'), 250),
               })),
-              iocs: iocs.map((i) => ({ ...i, value: scrubUntrustedText(String(i['value']), 200) })),
+              iocs: iocs.map((i) => ({
+                ...i,
+                value: scrubUntrustedText(String(i['value']), 200),
+                provenance: i['provenance'] ? scrubUntrustedText(String(i['provenance']), 200) : null,
+              })),
               timelineEvents: timeline.map((t) => ({
                 ...t,
+                category: scrubUntrustedText(String(t['category'] ?? ''), 120),
+                target_host: t['target_host'] ? scrubUntrustedText(String(t['target_host']), 120) : null,
                 summary: scrubUntrustedText(String(t['summary'] ?? ''), 250),
               })),
               existingAnalystFindings: findings.map((f) => ({
                 ...f,
+                title: scrubUntrustedText(String(f['title'] ?? ''), 200),
                 statement: scrubUntrustedText(String(f['statement'] ?? ''), 500),
                 limitations: scrubUntrustedText(String(f['limitations'] ?? ''), 250),
               })),
@@ -479,11 +511,29 @@ export class AiContextBuilder {
         .all() as Array<Record<string, unknown>>;
       summary = `General workspace overview (${labs.length} labs, ${recentCases.length} forensic cases, ${recentAlerts.length} recent alerts)`;
       sections.push(
-        `PLATFORM_OVERVIEW:\n${JSON.stringify({ recentRuns, recentAlerts, recentCases }, null, 2)}`,
+        `PLATFORM_OVERVIEW:\n${JSON.stringify(
+          {
+            recentRuns: recentRuns.map((r) => ({
+              ...r,
+              summary: scrubUntrustedText(String(r['summary'] ?? ''), 300),
+            })),
+            recentAlerts: recentAlerts.map((a) => ({
+              ...a,
+              rule_name: scrubUntrustedText(String(a['rule_name'] ?? ''), 200),
+              title: scrubUntrustedText(String(a['title'] ?? ''), 200),
+            })),
+            recentCases: recentCases.map((c) => ({
+              ...c,
+              title: scrubUntrustedText(String(c['title'] ?? ''), 200),
+            })),
+          },
+          null,
+          2,
+        )}`,
       );
     }
 
-    const joined = sections.join('\n\n');
+    const joined = redactSecretsText(sections.join('\n\n'));
     const boundedData =
       joined.length > AI_LIMITS.maxContextChars
         ? `${joined.slice(0, AI_LIMITS.maxContextChars)}\n...[CONTEXT_TRUNCATED_TO_SAFE_CEILING]`

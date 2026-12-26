@@ -530,7 +530,47 @@ export class ExecutionBroker {
     const request = SubmitJobRequestSchema.parse(rawRequest);
 
     const initiatedBy = request.initiatedBy ?? 'user';
-    const parameters = request.parameters ?? {};
+    const rawParams = { ...(request.parameters ?? {}) };
+
+    const paramPort = typeof rawParams['requestedPort'] === 'number' ? rawParams['requestedPort'] : undefined;
+    const paramHost = typeof rawParams['requestedHost'] === 'string' ? rawParams['requestedHost'] : undefined;
+    const paramSubnet =
+      typeof rawParams['requestedSubnetCidr'] === 'string'
+        ? rawParams['requestedSubnetCidr']
+        : undefined;
+
+    if (request.requestedPort !== undefined && paramPort !== undefined && request.requestedPort !== paramPort) {
+      throw new BrokerError('INVALID_PAYLOAD', 'Top-level requestedPort does not match parameters.requestedPort.');
+    }
+    if (request.requestedHost !== undefined && paramHost !== undefined && request.requestedHost !== paramHost) {
+      throw new BrokerError('INVALID_PAYLOAD', 'Top-level requestedHost does not match parameters.requestedHost.');
+    }
+    if (
+      request.requestedSubnetCidr !== undefined &&
+      paramSubnet !== undefined &&
+      request.requestedSubnetCidr !== paramSubnet
+    ) {
+      throw new BrokerError(
+        'INVALID_PAYLOAD',
+        'Top-level requestedSubnetCidr does not match parameters.requestedSubnetCidr.',
+      );
+    }
+
+    const effectiveRequestedPort = request.requestedPort ?? paramPort;
+    const effectiveRequestedHost = request.requestedHost ?? paramHost;
+    const effectiveRequestedSubnetCidr = request.requestedSubnetCidr ?? paramSubnet;
+
+    if (effectiveRequestedPort !== undefined) {
+      rawParams['requestedPort'] = effectiveRequestedPort;
+    }
+    if (effectiveRequestedHost !== undefined) {
+      rawParams['requestedHost'] = effectiveRequestedHost;
+    }
+    if (effectiveRequestedSubnetCidr !== undefined) {
+      rawParams['requestedSubnetCidr'] = effectiveRequestedSubnetCidr;
+    }
+
+    const parameters = rawParams;
     const parametersJson = canonicalizeJson(parameters);
 
     if (request.idempotencyKey) {
@@ -565,9 +605,9 @@ export class ExecutionBroker {
       labId: request.labId,
       targetId: request.targetId,
       operation: request.operation,
-      requestedPort: request.requestedPort,
-      requestedHost: request.requestedHost,
-      requestedSubnetCidr: request.requestedSubnetCidr,
+      requestedPort: effectiveRequestedPort,
+      requestedHost: effectiveRequestedHost,
+      requestedSubnetCidr: effectiveRequestedSubnetCidr,
     });
 
     this.audit.record({
@@ -610,6 +650,9 @@ export class ExecutionBroker {
           targetIdentityRevision: target.identityRevision,
           operation: request.operation,
           parameters,
+          requestedPort: effectiveRequestedPort,
+          requestedHost: effectiveRequestedHost,
+          requestedSubnetCidr: effectiveRequestedSubnetCidr,
         });
         const resourcePolicy = mergeResourcePolicy(request.resourcePolicy, false);
         this.insertJobRow({
@@ -673,6 +716,9 @@ export class ExecutionBroker {
       targetIdentityRevision: verifiedTarget.identityRevision,
       operation: request.operation,
       parameters,
+      requestedPort: effectiveRequestedPort,
+      requestedHost: effectiveRequestedHost,
+      requestedSubnetCidr: effectiveRequestedSubnetCidr,
     });
     const resourcePolicy = mergeResourcePolicy(
       request.resourcePolicy,
@@ -867,6 +913,26 @@ export class ExecutionBroker {
     }
 
     const parameters = JSON.parse(initialJob.parametersJson) as Record<string, unknown>;
+    const boundPort =
+      typeof parameters['requestedPort'] === 'number' ? parameters['requestedPort'] : undefined;
+    const boundHost =
+      typeof parameters['requestedHost'] === 'string' ? parameters['requestedHost'] : undefined;
+    const boundSubnetCidr =
+      typeof parameters['requestedSubnetCidr'] === 'string'
+        ? parameters['requestedSubnetCidr']
+        : undefined;
+
+    if (
+      (input.requestedPort !== undefined && input.requestedPort !== boundPort) ||
+      (input.requestedHost !== undefined && input.requestedHost !== boundHost) ||
+      (input.requestedSubnetCidr !== undefined && input.requestedSubnetCidr !== boundSubnetCidr)
+    ) {
+      throw new BrokerError(
+        'APPROVAL_MISMATCH',
+        'Execution host, port, or subnet override does not match the approved job parameters.',
+      );
+    }
+
     const currentDigest = computeExecutionRequestDigest({
       labId: lab.id,
       targetId: target.id,
@@ -874,6 +940,9 @@ export class ExecutionBroker {
       targetIdentityRevision: target.identityRevision,
       operation: initialJob.operation,
       parameters,
+      requestedPort: boundPort,
+      requestedHost: boundHost,
+      requestedSubnetCidr: boundSubnetCidr,
     });
 
     if (
@@ -888,17 +957,9 @@ export class ExecutionBroker {
     }
 
     // 2. Revalidate scope policy immediately before execution.
-    const effectivePort =
-      input.requestedPort ??
-      (typeof parameters['requestedPort'] === 'number' ? parameters['requestedPort'] : undefined);
-    const effectiveHost =
-      input.requestedHost ??
-      (typeof parameters['requestedHost'] === 'string' ? parameters['requestedHost'] : undefined);
-    const effectiveSubnetCidr =
-      input.requestedSubnetCidr ??
-      (typeof parameters['requestedSubnetCidr'] === 'string'
-        ? parameters['requestedSubnetCidr']
-        : undefined);
+    const effectivePort = boundPort;
+    const effectiveHost = boundHost;
+    const effectiveSubnetCidr = boundSubnetCidr;
 
     const decision = this.scopePolicy.evaluate({
       labId: lab.id,

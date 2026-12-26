@@ -114,11 +114,18 @@ export function parseIpv6(input: string): ParsedIp | null {
     };
   }
 
+  const canonicalIpv6 =
+    value === 0n
+      ? '::'
+      : value === 1n
+        ? '::1'
+        : groups.map((group) => group.replace(/^0+(?=.)/, '')).join(':');
+
   return {
     family: 6,
     value,
     bits: 128,
-    normalized: trimmed,
+    normalized: canonicalIpv6,
   };
 }
 
@@ -254,9 +261,30 @@ export function isWildcardHostname(hostname: string): boolean {
   return trimmed.includes('*') || trimmed.includes('?') || trimmed.length === 0;
 }
 
+function looksLikeAmbiguousNumericHost(hostname: string): boolean {
+  // Single-label decimal/octal/hex integer representations (e.g. "134744072", "0x08080808").
+  if (/^[0-9]+$/.test(hostname) || /^0x[0-9a-f]+$/i.test(hostname)) {
+    return true;
+  }
+  // Dotted numeric-only or hex/octal IPv4-like forms (e.g. "010.0.0.1", "10.0.0.01", "0x7f.0.0.1", "127.1").
+  const labels = hostname.split('.');
+  if (labels.length >= 2 && labels.length <= 4) {
+    const allNumericOrHex = labels.every(
+      (label) => /^(?:0x[0-9a-f]+|[0-9]+)$/i.test(label),
+    );
+    if (allNumericOrHex) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function validateExplicitHostname(hostname: string): boolean {
   const trimmed = hostname.trim().toLowerCase();
   if (isWildcardHostname(trimmed) || trimmed.length > 253) {
+    return false;
+  }
+  if (looksLikeAmbiguousNumericHost(trimmed)) {
     return false;
   }
   const labels = trimmed.split('.');

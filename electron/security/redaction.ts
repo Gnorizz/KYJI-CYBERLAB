@@ -5,14 +5,20 @@ const REDACTED_VALUE = '[REDACTED]';
 const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /\b(AIza[0-9A-Za-z_-]{20,})\b/g,
   /\b(sk-[0-9A-Za-z_-]{16,})\b/g,
-  /\b(ghp_[0-9A-Za-z]{20,})\b/g,
-  /\b(gho_[0-9A-Za-z]{20,})\b/g,
+  /\b(gh[pousr]_[0-9A-Za-z]{20,})\b/g,
+  /\b(github_pat_[0-9A-Za-z_]{20,})\b/g,
+  /\b(glpat-[0-9A-Za-z_-]{20,})\b/g,
+  /\b(xox[baprs]-[0-9A-Za-z-]{10,})\b/g,
+  /\b(hf_[0-9A-Za-z]{20,})\b/g,
+  /\b(npm_[0-9A-Za-z]{20,})\b/g,
+  /\b(ya29\.[0-9A-Za-z_-]{20,})\b/g,
   /\b(AKIA[0-9A-Z]{16})\b/g,
   /\b(eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,})\b/g,
-  /\b(Bearer\s+[0-9A-Za-z._~+/=-]{12,})\b/gi,
-  /(x-goog-api-key\s*[:=]\s*["']?)[^\s"',;]{8,}/gi,
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-  /((?:api[_-]?key|password|passwd|secret|token)\s*[:=]\s*["']?)[^\s"',;]{4,}/gi,
+  /\b((?:Bearer|Basic)\s+[0-9A-Za-z._~+/=-]{8,})\b/gi,
+  /\b([a-z][a-z0-9+.-]{0,16}:\/\/[^:\s/]{1,128}:)[^@\s/]{1,256}(@)/gi,
+  /\b(x-goog-api-key\s*[:=]\s*["']?)[^\s"',;]{8,}/gi,
+  /-----BEGIN [A-Z0-9 ]{0,24}PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]{0,24}PRIVATE KEY-----/g,
+  /\b([a-z0-9_.-]{0,32}(?:api[_-]?key|client[_-]?secret|access[_-]?key|secret[_-]?key|auth[_-]?token|password|passwd|secret|token)\s*[:=]\s*)(?:"[^"]{4,}"|'[^']{4,}'|[^\s"',;]{4,})/gi,
 ];
 
 const MAX_DEPTH = 5;
@@ -21,7 +27,10 @@ const MAX_STRING_LENGTH = 2000;
 export function redactSecretsText(input: string): string {
   let result = input;
   for (const pattern of SECRET_VALUE_PATTERNS) {
-    result = result.replace(pattern, (_match, prefix?: string) => {
+    result = result.replace(pattern, (_match, prefix?: string, suffix?: string) => {
+      if (prefix && suffix === '@') {
+        return `${prefix}${REDACTED_VALUE}@`;
+      }
       if (prefix && (prefix.includes(':') || prefix.includes('='))) {
         return `${prefix}${REDACTED_VALUE}`;
       }
@@ -32,9 +41,10 @@ export function redactSecretsText(input: string): string {
 }
 
 export function redactString(input: string): string {
-  const truncated =
-    input.length > MAX_STRING_LENGTH ? `${input.slice(0, MAX_STRING_LENGTH)}...[truncated]` : input;
-  return redactSecretsText(truncated);
+  const redacted = redactSecretsText(input);
+  return redacted.length > MAX_STRING_LENGTH
+    ? `${redacted.slice(0, MAX_STRING_LENGTH)}...[truncated]`
+    : redacted;
 }
 
 export function sanitizeContext(

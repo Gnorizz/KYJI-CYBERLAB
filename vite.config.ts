@@ -19,13 +19,22 @@ const PRODUCTION_CSP = [
   "form-action 'none'",
 ].join('; ');
 
+export function injectProductionCspMeta(html: string): string {
+  const eol = html.includes('\r\n') ? '\r\n' : '\n';
+  const metaTag = `    <meta http-equiv="Content-Security-Policy" content="${PRODUCTION_CSP}" />${eol}`;
+  const headPattern = /<head(?:\s[^>]*)?>\r?\n/i;
+  if (!headPattern.test(html)) {
+    throw new Error('Cannot inject production CSP meta tag: <head> tag not found in index.html.');
+  }
+  return html.replace(headPattern, (match) => `${match}${metaTag}`);
+}
+
 function injectProductionCsp(): Plugin {
   return {
     name: 'kyji-inject-production-csp',
     apply: 'build',
     transformIndexHtml(html) {
-      const metaTag = `    <meta http-equiv="Content-Security-Policy" content="${PRODUCTION_CSP}" />\n`;
-      return html.replace('<head>\n', `<head>\n${metaTag}`);
+      return injectProductionCspMeta(html);
     },
   };
 }

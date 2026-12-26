@@ -64,16 +64,28 @@ export interface RequestDigestInput {
   readonly targetIdentityRevision: number;
   readonly operation: string;
   readonly parameters: Record<string, unknown>;
+  readonly requestedPort?: number;
+  readonly requestedHost?: string;
+  readonly requestedSubnetCidr?: string;
 }
 
 export function computeExecutionRequestDigest(input: RequestDigestInput): string {
-  const canonical = canonicalizeJson({
+  const payload: Record<string, unknown> = {
     labId: input.labId,
     targetId: input.targetId,
     topologyRevision: input.topologyRevision,
     targetIdentityRevision: input.targetIdentityRevision,
     operation: input.operation,
     parameters: input.parameters,
-  });
-  return sha256Hex(canonical);
+  };
+  if (input.requestedPort !== undefined) {
+    payload['requestedPort'] = input.requestedPort;
+  }
+  if (input.requestedHost !== undefined) {
+    payload['requestedHost'] = input.requestedHost;
+  }
+  if (input.requestedSubnetCidr !== undefined) {
+    payload['requestedSubnetCidr'] = input.requestedSubnetCidr;
+  }
+  return sha256Hex(canonicalizeJson(payload));
 }

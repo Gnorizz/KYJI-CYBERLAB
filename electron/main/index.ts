@@ -44,25 +44,150 @@ let mainWindow: BrowserWindow | null = null;
 let databaseService: DatabaseService | null = null;
 let loggerService: LoggerService | null = null;
 let executionBroker: ExecutionBroker | null = null;
+let labSessionsService: LabSessionService | null = null;
+let intelligenceService: IntelligenceManagerService | null = null;
+let settingsService: SettingsService | null = null;
+let servicesInitialized = false;
+let isShuttingDown = false;
+let bootstrapPromise: Promise<void> | null = null;
+let windowPromise: Promise<void> | null = null;
+let cachedBundlePaths: ReturnType<typeof resolveBundlePaths> | null = null;
+let cachedDevServerUrl: string | undefined;
 let cspActive = false;
 
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-} else {
-  app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+function performCleanShutdown(): void {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+
+  try {
+    intelligenceService?.cancelAllRequests();
+  } catch {
+    // Best-effort cancellation during exit.
+  }
+
+  if (databaseService?.isReady()) {
+    try {
+      labSessionsService?.invalidateAllOnShutdown('Application shutting down.');
+    } catch {
+      // Best-effort session invalidation during exit.
     }
+  }
+
+  try {
+    executionBroker?.shutdown();
+  } catch {
+    // Best-effort job cancellation during exit.
+  }
+
+  try {
+    databaseService?.close();
+  } catch {
+    // Best-effort DB close during exit.
+  }
+
+  executionBroker = null;
+  labSessionsService = null;
+  intelligenceService = null;
+  settingsService = null;
+  databaseService = null;
+  loggerService?.info('main', 'shutdown', 'KYJI CYBERLAB shutting down cleanly.');
+}
+
+async function ensureMainWindow(): Promise<void> {
+  if (isShuttingDown) return;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+    return;
+  }
+  if (windowPromise) {
+    return windowPromise;
+  }
+  if (!cachedBundlePaths) {
+    return;
+  }
+  const bundlePaths = cachedBundlePaths;
+  const devServerUrl = cachedDevServerUrl;
+
+  windowPromise = (async () => {
+    const win = createMainWindow({
+      bundlePaths,
+      devServerUrl,
+      logger: loggerService!,
+      shouldConfirmClose: () => {
+        if (!databaseService?.isReady() || !settingsService) return false;
+        try {
+          return settingsService.getSettings().confirmBeforeExit;
+        } catch {
+          return false;
+        }
+      },
+    });
+    mainWindow = win;
+
+    win.on('close', (event) => {
+      if (isShuttingDown || !databaseService?.isReady() || !settingsService || win.isDestroyed()) {
+        return;
+      }
+      try {
+        if (!settingsService.getSettings().confirmBeforeExit) return;
+        const response = dialog.showMessageBoxSync(win, {
+          type: 'question',
+          buttons: ['Cancel', 'Close KYJI CYBERLAB'],
+          defaultId: 0,
+          cancelId: 0,
+          title: 'Confirm Exit',
+          message: 'Close KYJI CYBERLAB?',
+        });
+        if (response === 0) {
+          event.preventDefault();
+        }
+      } catch {
+        // Allow closing if confirmation dialog cannot read settings.
+      }
+    });
+
+    win.on('closed', () => {
+      if (mainWindow === win) {
+        mainWindow = null;
+      }
+    });
+
+    await loadMainWindowContent(win, bundlePaths, devServerUrl);
+  })().finally(() => {
+    windowPromise = null;
   });
+
+  return windowPromise;
 }
 
 async function bootstrap(): Promise<void> {
+  if (isShuttingDown) return;
+  if (servicesInitialized) {
+    await ensureMainWindow();
+    return;
+  }
+  if (bootstrapPromise) {
+    return bootstrapPromise;
+  }
+
+  bootstrapPromise = bootstrapInternal()
+    .then(() => {
+      servicesInitialized = true;
+    })
+    .finally(() => {
+      bootstrapPromise = null;
+    });
+
+  return bootstrapPromise;
+}
+
+async function bootstrapInternal(): Promise<void> {
   const userDataDir = app.getPath('userData');
   const config = createAppConfig(userDataDir, process.env);
   const isDev = !app.isPackaged && Boolean(config.environment.devServerUrl);
   const devServerUrl = isDev ? config.environment.devServerUrl : undefined;
+  cachedDevServerUrl = devServerUrl;
 
   const logger = new LoggerService({
     logFilePath: config.paths.logFilePath,
@@ -280,6 +405,9 @@ async function bootstrap(): Promise<void> {
     getTotalMissionsCount: () => missionCatalogue.getAllDefinitions().filter((d) => !d.retired).length,
   });
   executionBroker = broker;
+  labSessionsService = sessions;
+  intelligenceService = intelligence;
+  settingsService = settings;
 
   if (database.isReady()) {
     try {
@@ -387,6 +515,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const bundlePaths = resolveBundlePaths(__dirname, app.getAppPath());
+  cachedBundlePaths = bundlePaths;
 
   const getWindowTrust = (): ExpectedWindowTrust | null => {
     if (!mainWindow || mainWindow.isDestroyed()) return null;
@@ -442,83 +571,66 @@ async function bootstrap(): Promise<void> {
     getWindowTrust,
   });
 
-  mainWindow = createMainWindow({
-    bundlePaths,
-    devServerUrl,
-    logger,
-    shouldConfirmClose: () => {
-      if (!database.isReady()) return false;
-      try {
-        return settings.getSettings().confirmBeforeExit;
-      } catch {
-        return false;
-      }
-    },
-  });
-
-  mainWindow.on('close', (event) => {
-    if (!database.isReady()) return;
-    try {
-      if (!settings.getSettings().confirmBeforeExit || !mainWindow) return;
-      const response = dialog.showMessageBoxSync(mainWindow, {
-        type: 'question',
-        buttons: ['Cancel', 'Close KYJI CYBERLAB'],
-        defaultId: 0,
-        cancelId: 0,
-        title: 'Confirm Exit',
-        message: 'Close KYJI CYBERLAB?',
-      });
-      if (response === 0) {
-        event.preventDefault();
-      }
-    } catch {
-      // Allow closing if confirmation dialog cannot read settings.
-    }
-  });
-
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-  });
-
-  await loadMainWindowContent(mainWindow, bundlePaths, devServerUrl);
+  await ensureMainWindow();
 }
 
-process.on('unhandledRejection', (reason) => {
-  const message = reason instanceof Error ? reason.message : String(reason);
-  loggerService?.error('process', 'unhandled-rejection', message, { errorCode: 'INTERNAL_ERROR' });
-});
-
-process.on('uncaughtException', (error) => {
-  loggerService?.error('process', 'uncaught-exception', error.message, {
-    errorCode: 'INTERNAL_ERROR',
-  });
-});
-
-app.whenReady().then(() => {
-  void bootstrap().catch((error) => {
-    const message = error instanceof Error ? error.message : 'Fatal startup error.';
-    loggerService?.error('main', 'bootstrap-failed', message, { errorCode: 'INTERNAL_ERROR' });
-    dialog.showErrorBox('KYJI CYBERLAB — Startup Error', message);
-    app.quit();
-  });
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      void bootstrap();
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (isShuttingDown) return;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    } else if (servicesInitialized) {
+      void ensureMainWindow();
     }
   });
-});
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
+  process.on('unhandledRejection', (reason) => {
+    const message = reason instanceof Error ? reason.message : String(reason);
+    loggerService?.error('process', 'unhandled-rejection', message, { errorCode: 'INTERNAL_ERROR' });
+  });
 
-app.on('before-quit', () => {
-  executionBroker?.shutdown();
-  executionBroker = null;
-  databaseService?.close();
-  databaseService = null;
-  loggerService?.info('main', 'shutdown', 'KYJI CYBERLAB shutting down cleanly.');
-});
+  process.on('uncaughtException', (error) => {
+    loggerService?.error('process', 'uncaught-exception', error.message, {
+      errorCode: 'INTERNAL_ERROR',
+    });
+  });
+
+  app.whenReady().then(() => {
+    void bootstrap().catch((error) => {
+      const message = error instanceof Error ? error.message : 'Fatal startup error.';
+      loggerService?.error('main', 'bootstrap-failed', message, { errorCode: 'INTERNAL_ERROR' });
+      dialog.showErrorBox('KYJI CYBERLAB — Startup Error', message);
+      app.quit();
+    });
+
+    app.on('activate', () => {
+      if (isShuttingDown) return;
+      if (BrowserWindow.getAllWindows().length === 0) {
+        if (servicesInitialized) {
+          void ensureMainWindow().catch((error) => {
+            const message = error instanceof Error ? error.message : 'Window recreation failed.';
+            loggerService?.error('main', 'window-recreate-failed', message, {
+              errorCode: 'INTERNAL_ERROR',
+            });
+          });
+        } else {
+          void bootstrap();
+        }
+      }
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+
+  app.on('before-quit', () => {
+    performCleanShutdown();
+  });
+}

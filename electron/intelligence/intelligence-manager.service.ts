@@ -351,6 +351,20 @@ export class IntelligenceManagerService {
     return { cancelled: true };
   }
 
+  cancelAllRequests(): number {
+    const requestIds = [...this.activeRequests.keys()];
+    let cancelled = 0;
+    for (const requestId of requestIds) {
+      const active = this.activeRequests.get(requestId);
+      if (!active) continue;
+      active.controller.abort(new Error('Application shutting down.'));
+      this.providers.get(active.providerId)?.cancel(requestId);
+      this.activeRequests.delete(requestId);
+      cancelled += 1;
+    }
+    return cancelled;
+  }
+
   async askAssistant(input: AskAiAssistantInput, actor = 'local-user'): Promise<AiInteractionRecord> {
     const cfg = this.resolveTargetProviderConfig(input.providerId);
     const effectiveModel = input.modelOverride?.trim() || cfg.modelName;
